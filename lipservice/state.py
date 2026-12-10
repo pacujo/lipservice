@@ -136,6 +136,18 @@ class ProxyState:
         }
         self.storage.append_meta_message(net.name, msg)
 
+    def _try_inject_meta(self, net: NetworkState, text: str) -> None:
+        try:
+            self._inject_meta(net, text)
+        except Exception:
+            log.exception("Failed to persist network meta for %s", net.name)
+
+    def _try_persist_network(self, net: NetworkState) -> None:
+        try:
+            self._persist_network(net)
+        except Exception:
+            log.exception("Failed to persist network config for %s", net.name)
+
     async def start_db_monitor(self) -> None:
         if not hasattr(self.storage, "ping"):
             return
@@ -238,7 +250,15 @@ class ProxyState:
             "type": "meta",
             "text": text,
         }
-        self.storage.append_channel_message(network_name, channel, msg)
+        try:
+            self.storage.append_channel_message(network_name, channel, msg)
+        except Exception:
+            log.exception(
+                "Failed to persist channel meta for %s %s",
+                network_name, channel,
+            )
+            self._tmp_id_counter += 1
+            msg["id"] = f"tmp_{self._tmp_id_counter:06d}"
         await self.event_bus.publish("message", {
             "network": network_name, "channel": channel, **msg,
         })
@@ -257,8 +277,6 @@ class ProxyState:
             net.state = data["state"]
             if data["state"] == "connected":
                 net.reconnect_delay = 1.0
-                if prev_state == "connecting":
-                    self._inject_meta(net, f"Connected to {net.host}")
                 if net.nickserv_password and net.client:
                     try:
                         await net.client.privmsg(
@@ -277,8 +295,6 @@ class ProxyState:
                         except Exception:
                             pass
             elif data["state"] == "disconnected":
-                if prev_state in ("connected", "connecting"):
-                    self._inject_meta(net, f"Disconnected from {net.host}")
                 for ch in net.channels.values():
                     ch.members.clear()
                 if net.auto_reconnect:
@@ -287,31 +303,56 @@ class ProxyState:
                 "network": network_name,
                 "state": data["state"],
             })
+            if data["state"] == "connected":
+                if prev_state == "connecting":
+                    self._try_inject_meta(net, f"Connected to {net.host}")
+            elif data["state"] == "disconnected":
+                if prev_state in ("connected", "connecting"):
+                    self._try_inject_meta(
+                        net, f"Disconnected from {net.host}",
+                    )
 
         elif event_type == "message":
-            msg_id = self.storage.next_message_id()
             msg: Message = {
-                "id": msg_id,
+                "id": "",
                 "time": now,
                 "from": data["from"],
                 "type": data["type"],
                 "text": data["text"],
             }
-            if "channel" in data:
-                channel: str = data["channel"]
-                if channel not in net.channels:
-                    net.channels[channel] = ChannelState(name=channel)
-                self.storage.append_channel_message(
-                    network_name, channel, msg,
+            try:
+                msg["id"] = self.storage.next_message_id()
+                if "channel" in data:
+                    channel = data["channel"]
+                    if channel not in net.channels:
+                        net.channels[channel] = ChannelState(name=channel)
+                    self.storage.append_channel_message(
+                        network_name, channel, msg,
+                    )
+                else:
+                    nick = data.get("nick", data["from"])
+                    self.storage.append_private_message(
+                        network_name, nick, msg,
+                    )
+            except Exception:
+                log.exception(
+                    "Failed to persist IRC message on %s", network_name,
                 )
+                self._tmp_id_counter += 1
+                msg["id"] = f"tmp_{self._tmp_id_counter:06d}"
+                if "channel" in data:
+                    channel = data["channel"]
+                    if channel not in net.channels:
+                        net.channels[channel] = ChannelState(name=channel)
+                else:
+                    nick = data.get("nick", data["from"])
+            if "channel" in data:
+                channel = data["channel"]
                 await self.event_bus.publish("message", {
                     "network": network_name, "channel": channel, **msg,
                 })
             else:
-                nick: str = data.get("nick", data["from"])
-                self.storage.append_private_message(
-                    network_name, nick, msg,
-                )
+                nick = data.get("nick", data["from"])
                 await self.event_bus.publish("message", {
                     "network": network_name, "nick": nick, **msg,
                 })
@@ -331,7 +372,7 @@ class ProxyState:
             )
             if data["nick"] == net.nick:
                 self._resolve_join(network_name, channel)
-                self._persist_network(net)
+                self._try_persist_network(net)
             await self._inject_channel_meta(
                 network_name, channel,
                 f"{data['nick']} has joined",
@@ -360,7 +401,7 @@ class ProxyState:
                 if data["nick"] == net.nick:
                     ch.joined = False
                     ch.members.clear()
-                    self._persist_network(net)
+                    self._try_persist_network(net)
             await self.event_bus.publish("part", {
                 "network": network_name, **data,
             })
@@ -391,7 +432,7 @@ class ProxyState:
                 net.channels[channel].members.pop(data["nick"], None)
                 if data["nick"] == net.nick:
                     del net.channels[channel]
-                    self._persist_network(net)
+                    self._try_persist_network(net)
             await self.event_bus.publish("kick", {
                 "network": network_name, **data,
             })
@@ -482,7 +523,7 @@ class ProxyState:
             if not net or not net.auto_reconnect:
                 return
 
-            self._inject_meta(
+            self._try_inject_meta(
                 net, f"Reconnecting to {net.host} (attempt after {delay:.0f} s)",
             )
             client = IRCClient(

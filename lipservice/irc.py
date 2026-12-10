@@ -1,8 +1,11 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import ssl
 import time
+
+log = logging.getLogger(__name__)
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Any
@@ -219,9 +222,16 @@ class IRCClient:
         finally:
             self.connected = False
             self.registered = False
-            await self.on_event(
-                self.network_name, "network_state", {"state": "disconnected"},
-            )
+            try:
+                await self.on_event(
+                    self.network_name, "network_state",
+                    {"state": "disconnected"},
+                )
+            except Exception:
+                log.exception(
+                    "Disconnect notification failed for %s",
+                    self.network_name,
+                )
 
     async def _handle(self, msg: IRCMessage) -> None:
         handler = {
